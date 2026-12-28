@@ -66,14 +66,13 @@ Segunda execução sem `--sobrescrever`: o último evento é `"status": "ignorad
 
 Exit 0 não prova sucesso: num PDF corrompido o exit é 0. Leia o último evento do JSON.
 
-## Bugs conhecidos (não corrigidos)
+## Bugs conhecidos
 
-- Texto alterado em página curta: `core/converter.py` (`_MIN_TEXTO_PAGINA = 50`) manda para OCR toda página com menos de 50 caracteres, mesmo com texto nativo. Por isso `Teste de CI.` sai `Teste de Cl.` e `Item II e CIA.` sai `Item Ile CIA.`. O `pymupdf4llm` sozinho devolve o texto certo. Página curta passa por OCR, precisa de tesseract instalado.
-- Workaround: PDF de teste com mais de 50 caracteres por página não cai no OCR.
+Nenhum registrado nesta skill no momento.
 
 ## Não cobre
 
 - GUI SwiftUI (`gui/`) e o bridge Swift.
-- OCR (Tesseract): só o caso de página curta (abaixo de 50 caracteres) foi observado; OCR de página escaneada não foi testado nesta skill.
+- OCR (Tesseract) de página escaneada real: o e2e desta skill cobre só texto nativo, inclusive página curta sem sinal de scan. Scan e OCR são cobertos por testes com mock do OCR em `tests/test_converter.py`, sem Tesseract real.
 - Subcomando `llm` e qualquer chamada a servidor LLM.
 - Build do binário (PyInstaller, `scripts/build_app.sh`): lento, fica para o CI.

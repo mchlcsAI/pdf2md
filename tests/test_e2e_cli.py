@@ -13,9 +13,9 @@ from pathlib import Path
 import fitz  # PyMuPDF
 
 RAIZ = Path(__file__).resolve().parent.parent
-# Abaixo de 50 caracteres a página vai para OCR (_MIN_TEXTO_PAGINA em core/converter.py),
-# e o OCR troca "CI" por "Cl" e "II" por "Il". Acima de 50, a página segue o caminho de
-# texto nativo: este teste prova que o texto chega intacto ao .md.
+# Mais de 50 caracteres (_MIN_TEXTO_PAGINA em core/converter.py): caminho nativo direto.
+# Página curta sem sinal de scan também fica nativa (teste abaixo); antes ia ao OCR,
+# que troca "CI" por "Cl" e "II" por "Il".
 TEXTO_PDF = "Documento end to end da CLI: Teste de CI e Item II, texto nativo sem OCR."
 
 
@@ -78,3 +78,21 @@ def test_e2e_segunda_execucao_sem_sobrescrever_preserva_edicao(tmp_path):
     assert segunda.returncode == 0, segunda.stderr
     assert _linhas_json(segunda.stdout)[-1]["status"] == "ignorado"
     assert destino.read_text(encoding="utf-8") == edicao_manual
+
+
+def test_e2e_pagina_curta_nativa_sai_intacta(tmp_path):
+    """PDF de página curta com texto nativo: o .md traz o texto exato, sem OCR (sem tesseract)."""
+    pdf = tmp_path / "curta.pdf"
+    doc = fitz.open()
+    pagina = doc.new_page(width=595, height=842)
+    pagina.insert_text((50, 50), "Teste de CI.")
+    doc.save(str(pdf))
+    doc.close()
+    saida = tmp_path / "saida"
+
+    resultado = _rodar_cli(str(pdf), str(saida), "--json")
+
+    assert resultado.returncode == 0, resultado.stderr
+    assert _linhas_json(resultado.stdout)[-1]["status"] == "concluido"
+    markdown = (saida / "curta.md").read_text(encoding="utf-8")
+    assert "Teste de CI." in markdown
