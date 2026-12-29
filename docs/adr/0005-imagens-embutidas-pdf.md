@@ -74,6 +74,10 @@ Decisões travadas:
 - Gráfico vetorial é recortado em PNG (200 dpi); imagem raster que é a figura
   inteira usa o arquivo original. O que o layout não marcar como figura continua
   indo ao fim da página.
+- Página com texto curto (menos de 50 caracteres) vai ao OCR quando as imagens
+  somam 20% da área ou mais. **Risco aceito:** entre 10% e 20% (ex.: recibo
+  pequeno com um título) a página fica como figura e o texto dentro da imagem
+  não entra no `.md`. Separar isso de "figura com legenda" pediria OCR da figura.
 
 ## Alternativas rejeitadas
 
