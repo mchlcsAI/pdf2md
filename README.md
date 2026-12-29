@@ -134,8 +134,8 @@ pdf2md llm testar --json     # → {"ok":true,"latencia_ms":42}
 
 | Mode | Behavior |
 |------|----------|
-| `transcrever` (default) | Current behavior — byte-identical output, OCR for scanned pages |
-| `extrair` | Saves images as files in `<stem>_assets/` next to the MD and links `![](...)`. Scanned pages persist the 300dpi render as `pNNN_full.png` |
+| `transcrever` (default for DOCX) | Text only, OCR for scanned pages |
+| `extrair` (default for PDF) | Saves images as files in `<stem>_assets/` next to the MD and links `![](...)`. In PDFs, figures (raster images and vector charts) are linked where they appear on the page. Scanned pages persist the 300dpi render as `pNNN_full.png` |
 | `ambos` | `extrair` + OCR of each image as the link's alt-text. With `--obsidian` the OCR goes into the embed as `![[img.png|text]]`. DOCX also needs Tesseract in this mode |
 | `ignorar` | Discards images without OCR |
 

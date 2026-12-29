@@ -163,6 +163,7 @@ Corrija os problemas de qualidade sem alterar o conteúdo:
 - Junte palavras quebradas por hifenização (ex: "pala-\nvra" → "palavra")
 - Corrija acentuação PT-BR quando evidente (ã, ç, é, ó, á, etc.)
 - Preserve estrutura Markdown (headings, listas, tabelas, código)
+- Mantenha os links de imagem (![...](...) e ![[...]]) iguais e no mesmo lugar
 - NÃO adicione nem remova informação — só corrija forma
 
 Retorne APENAS o Markdown corrigido, sem explicação ou comentários.

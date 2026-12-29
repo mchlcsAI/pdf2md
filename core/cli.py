@@ -232,7 +232,7 @@ def _silenciar_stdout_nativo() -> Iterator[int]:
 
 
 def _requer_ocr(
-    origem: Path | list[Path], imagens: ModoImagem = ModoImagem.transcrever,
+    origem: Path | list[Path], imagens: ModoImagem | None = None,
 ) -> bool:
     """
     True se a entrada pode exigir OCR (imagens ou PDFs).
@@ -288,11 +288,11 @@ def converter(
         None, "--llm-modelo",
         help="Modelo LLM (precedência: flag > PDF2MD_LLM_MODEL > llama3.2-vision).",
     ),
-    imagens: ModoImagem = typer.Option(
-        ModoImagem.transcrever, "--imagens",
-        help="Política de imagens embutidas em PDF e DOCX: transcrever (OCR de scans), "
-             "extrair (salva assets + links), ambos (extrai + OCR no alt-text) ou "
-             "ignorar (descarta sem OCR). Só se aplica a PDF e DOCX.",
+    imagens: ModoImagem | None = typer.Option(
+        None, "--imagens",
+        help="Política de imagens embutidas em PDF e DOCX: extrair (salva assets + links; "
+             "padrão em PDF), transcrever (só texto; padrão em DOCX), ambos (extrai + OCR "
+             "no alt-text) ou ignorar (descarta sem OCR). Só se aplica a PDF e DOCX.",
     ),
     assets_dir: Path | None = typer.Option(
         None, "--assets-dir",

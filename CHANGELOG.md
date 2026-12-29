@@ -7,6 +7,9 @@ Versioning follows [SemVer](https://semver.org/).
 
 ### Changed
 
+- PDF mantém imagens como imagem por padrão (`--imagens extrair`), na posição em
+  que aparecem; gráficos vetoriais viram PNG em vez de texto solto.
+  `--imagens transcrever` volta ao comportamento anterior.
 - CI: push só em `main`, `pull_request` para qualquer base (PRs empilhados), e run
   anterior do mesmo PR cancelado. Antes cada push em branch com PR rodava o workflow
   duas vezes. Em PR, push novo cancela o run anterior do mesmo PR; em `main` cada

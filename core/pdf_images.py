@@ -25,10 +25,14 @@ from core.image_assets import (
     registrar_asset,
 )
 
+# Resolução do recorte de figura: nítido na tela sem inflar o arquivo.
+_DPI_FIGURA = 200
+
 __all__ = [
     "AssetImagem",
     "ColetorAssets",
     "extrair_imagens",
+    "renderizar_figura",
     "preparar_assets_dir",
     "caminho_seguro",
 ]
@@ -71,11 +75,84 @@ def _extrair_bruto(doc: fitz.Document, xref: int) -> tuple[bytes, str] | None:
     return dados, ext
 
 
+def _original_fiel(pagina: fitz.Page, recorte: fitz.Rect) -> tuple[int, int] | None:
+    """
+    (índice, xref) da imagem embutida quando ela é a figura inteira, exatamente
+    como aparece na página — aí o arquivo original (resolução cheia) serve.
+
+    Qualquer diferença visível (máscara, rotação, CMYK, texto ou desenho por
+    cima, mais de uma imagem) devolve None e a figura é recortada da página.
+    """
+    infos = [
+        i for i in pagina.get_image_info(xrefs=True)
+        if not (fitz.Rect(i["bbox"]) & recorte).is_empty
+    ]
+    if len(infos) != 1 or not infos[0]["xref"]:
+        return None
+    info = infos[0]
+    if any(abs(a - b) > 3 for a, b in zip(info["bbox"], recorte, strict=True)):
+        return None
+    a, b, c, d = info["transform"][:4]
+    if a <= 0 or d <= 0 or abs(b) > 1e-3 or abs(c) > 1e-3 or info["colorspace"] > 3:
+        return None
+    embutidas = [(i[0], i[1]) for i in pagina.get_images(full=True)]
+    indice, mascara = next(
+        ((n, m) for n, (xref, m) in enumerate(embutidas) if xref == info["xref"]),
+        (None, None),
+    )
+    if indice is None or mascara or pagina.get_text(clip=recorte).strip():
+        return None
+    if any(desenho["rect"].intersects(recorte) for desenho in pagina.get_drawings()):
+        return None
+    return indice, info["xref"]
+
+
+def renderizar_figura(
+    pagina: fitz.Page,
+    num_pagina: int,
+    indice: int,
+    retangulo: fitz.Rect,
+    assets_dir: Path,
+    coletor: ColetorAssets,
+) -> tuple[AssetImagem | None, str | None]:
+    """
+    Grava uma figura da página: o arquivo embutido original quando ele é a
+    figura inteira, senão o recorte em PNG (raster composto ou gráfico vetorial).
+
+    Mesmos limites e nomenclatura gerada dos assets embutidos (D4/D5).
+
+    Returns:
+        (asset, aviso) — asset None quando a figura não pôde ser gravada.
+    """
+    descricao = f"{indice + 1} da página {num_pagina + 1}"
+    if coletor.atingiu_limite():
+        return None, "limite de imagens por documento excedido — extração interrompida"
+    recorte = retangulo & pagina.rect
+    if recorte.is_empty:
+        return None, None
+    try:
+        original = _original_fiel(pagina, recorte)
+        extraido = _extrair_bruto(pagina.parent, original[1]) if original else None
+        if original and extraido:
+            nome = f"img_p{num_pagina + 1:03d}_{original[0]}"
+            dados, ext = extraido
+        else:
+            nome = f"fig_p{num_pagina + 1:03d}_{indice}"
+            dados = pagina.get_pixmap(clip=recorte, dpi=_DPI_FIGURA).tobytes("png")
+            ext = ".png"
+    except Exception:
+        return None, _aviso_nao_extraida(indice, num_pagina)
+    return registrar_asset(
+        preparar_assets_dir(assets_dir), coletor, nome, ext, dados, descricao,
+    )
+
+
 def extrair_imagens(
     doc: fitz.Document,
     num_pagina: int,
     assets_dir: Path,
     coletor: ColetorAssets | None = None,
+    pular_xrefs: set[int] | None = None,
 ) -> tuple[list[AssetImagem], list[str]]:
     """
     Extrai as imagens embutidas de uma página para assets_dir.
@@ -104,6 +181,8 @@ def extrair_imagens(
 
     informacoes = pagina.get_images(full=True)
     for idx, info in enumerate(informacoes):
+        if pular_xrefs and info[0] in pular_xrefs:
+            continue
         if coletor.atingiu_limite():
             avisos.append(
                 "limite de imagens por documento excedido — extração interrompida"

@@ -8,12 +8,13 @@ import os
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import fitz  # PyMuPDF
 import pymupdf4llm
 
 from core.glifos_tex import extrair_glifos_tex, reparar_hook_linha
-from core.image_assets import ColetorAssets, ContextoAssets
+from core.image_assets import AssetImagem, ColetorAssets, ContextoAssets
 from core.image_converter import (
     _configurar_tesseract_cmd,
     alt_text_enxuto,
@@ -21,7 +22,7 @@ from core.image_converter import (
     ocr_bytes,
     wikilink_imagem,
 )
-from core.pdf_images import extrair_imagens
+from core.pdf_images import extrair_imagens, renderizar_figura
 from core.quality import reparar_ligaduras
 from core.utils import (
     _MAX_BYTES_RENDER_PAGINA,
@@ -38,6 +39,18 @@ _MIN_TEXTO_PAGINA = 50
 
 # DPI para renderização de páginas sem texto nativo (para OCR).
 _OCR_DPI = 300
+
+# Início do placeholder que o pymupdf4llm deixa no lugar de uma figura
+# (imagem, gráfico vetorial, fórmula ou tabela sem estrutura reconhecível).
+_MARCA_FIGURA = "**==> picture ["
+
+# Pedaços de um mesmo desenho vetorial ficam a poucos pontos um do outro.
+_DISTANCIA_PEDACOS = 50.0
+# Eixos e traços soltos ao redor de um gráfico entram no recorte até esta folga.
+_FOLGA_TRACOS = 40.0
+
+# Figura que cobre quase a página toda é scan, não figura dentro de texto.
+_FRACAO_PAGINA_SCAN = 0.8
 
 # Margem vertical padrão (em % da altura da página) ignorada quando
 # --ignorar-margens está ativo. Cobre cabeçalhos e rodapés comuns.
@@ -223,13 +236,30 @@ def _processar_pagina(
     if bruto is not None:
         bruto.append(texto_pagina)
 
-    if len(texto_pagina.strip()) >= _MIN_TEXTO_PAGINA:
+    chunk = chunks[num_pagina] if num_pagina < len(chunks) else {}
+    # Contexto de assets só quando o modo pede as imagens no .md.
+    extracao = (
+        contexto
+        if contexto is not None and contexto.modo in (ModoImagem.extrair, ModoImagem.ambos)
+        else None
+    )
+
+    if len(texto_pagina.strip()) >= _MIN_TEXTO_PAGINA or (
+        extracao and _pagina_de_figura(pagina, texto_pagina, chunk)
+    ):
+        figuras: list[tuple[fitz.Rect, tuple[int, int], str]] = []
+        cobertos: set[int] = set()
+        if extracao:
+            figuras, cobertos = _renderizar_figuras(pagina, num_pagina, chunk, extracao)
         if ignorar_margens > 0:
-            texto = _texto_filtrado_margens(pagina, ignorar_margens)
+            texto = _texto_filtrado_margens(pagina, ignorar_margens, figuras)
         else:
+            if figuras:
+                chunk_com_links = {**chunk, "text": _inserir_figuras(chunk["text"], figuras)}
+                chunks = [*chunks[:num_pagina], chunk_com_links, *chunks[num_pagina + 1:]]
             texto = _texto_nativo_pagina(num_pagina, chunks, texto_pagina)
-        if contexto is not None and contexto.modo in (ModoImagem.extrair, ModoImagem.ambos):
-            texto = _anexar_imagens_embutidas(doc, num_pagina, texto, contexto)
+        if extracao:
+            texto = _anexar_imagens_embutidas(doc, num_pagina, texto, extracao, cobertos)
         return texto
 
     # Página-scan (sem texto nativo): OCR do render.
@@ -247,7 +277,145 @@ def _texto_nativo_pagina(num_pagina: int, chunks: list[dict[str, Any]], texto_br
     return texto_bruto.strip()
 
 
-def _texto_filtrado_margens(pagina: fitz.Page, margem_pct: float) -> str:
+def _caixas_de_figura(chunk: dict[str, Any]) -> list[tuple[fitz.Rect, tuple[int, int]]]:
+    """(retângulo, trecho do chunk) de cada figura que o layout deixou de fora do texto."""
+    texto = chunk.get("text") or ""
+    return [
+        (fitz.Rect(caixa["bbox"]), caixa["pos"])
+        for caixa in chunk.get("page_boxes") or []
+        if texto[caixa["pos"][0]:caixa["pos"][1]].startswith(_MARCA_FIGURA)
+    ]
+
+
+def _agrupar_figuras(
+    pagina: fitz.Page, chunk: dict[str, Any]
+) -> list[tuple[fitz.Rect, tuple[int, int]]]:
+    """
+    Junta pedaços vizinhos de um desenho vetorial (o layout separa um gráfico em
+    uma caixa por barra) e inclui os traços soltos em volta, como os eixos.
+    Imagens raster distintas continuam separadas.
+    """
+    rasters = [fitz.Rect(i["bbox"]) for i in pagina.get_image_info()]
+
+    def _tem_raster(ret: fitz.Rect) -> bool:
+        return any(not (ret & r).is_empty for r in rasters)
+
+    grupos: list[tuple[fitz.Rect, tuple[int, int]]] = []
+    for ret, (inicio, fim) in _caixas_de_figura(chunk):
+        if grupos:
+            anterior, (ini_ant, fim_ant) = grupos[-1]
+            folga = anterior + (-_DISTANCIA_PEDACOS, -_DISTANCIA_PEDACOS,
+                                _DISTANCIA_PEDACOS, _DISTANCIA_PEDACOS)
+            # fim_ant == inicio: nenhum texto entre as duas caixas.
+            if fim_ant == inicio and not (folga & ret).is_empty and not (
+                _tem_raster(anterior) or _tem_raster(ret)
+            ):
+                grupos[-1] = (anterior | ret, (ini_ant, fim))
+                continue
+        grupos.append((ret, (inicio, fim)))
+
+    figuras_pos = {pos[0] for _, pos in _caixas_de_figura(chunk)}
+    textos = [
+        fitz.Rect(c["bbox"]) for c in chunk.get("page_boxes") or []
+        if c["pos"][0] not in figuras_pos
+    ]
+    tracos = [d["rect"] for d in pagina.get_drawings()] if grupos else []
+    resultado = []
+    for ret, pos in grupos:
+        if not _tem_raster(ret):
+            ret = _incluir_tracos(ret, tracos, textos)
+        resultado.append((ret, pos))
+    return resultado
+
+
+def _incluir_tracos(
+    ret: fitz.Rect, tracos: list[fitz.Rect], textos: list[fitz.Rect]
+) -> fitz.Rect:
+    """Estende o recorte até os traços próximos, sem avançar sobre texto."""
+    limite = ret + (-_FOLGA_TRACOS, -_FOLGA_TRACOS, _FOLGA_TRACOS, _FOLGA_TRACOS)
+    # Comparação manual: uma linha reta tem retângulo "vazio" para o PyMuPDF.
+    perto = [
+        t for t in tracos
+        if t.x0 >= limite.x0 and t.y0 >= limite.y0 and t.x1 <= limite.x1 and t.y1 <= limite.y1
+    ]
+    if not perto:
+        return ret
+    ampliado = fitz.Rect(
+        min(ret.x0, *(t.x0 - 1 for t in perto)), min(ret.y0, *(t.y0 - 1 for t in perto)),
+        max(ret.x1, *(t.x1 + 1 for t in perto)), max(ret.y1, *(t.y1 + 1 for t in perto)),
+    )
+    if any(not (ampliado & texto).is_empty for texto in textos):
+        return ret
+    return ampliado
+
+
+def _ocupa_pagina(pagina: fitz.Page, ret: fitz.Rect) -> bool:
+    """True quando a figura cobre quase a página toda (scan, fundo, pôster)."""
+    return bool(abs(ret & pagina.rect) >= abs(pagina.rect) * _FRACAO_PAGINA_SCAN)
+
+
+def _pagina_de_figura(pagina: fitz.Page, texto_pagina: str, chunk: dict[str, Any]) -> bool:
+    """
+    True para página com pouco texto nativo (ex.: só a legenda) e figura que
+    não ocupa a página toda: sem isto ela iria para o OCR e a figura viraria texto.
+    """
+    if not texto_pagina.strip():
+        return False
+    caixas = _caixas_de_figura(chunk)
+    return bool(caixas) and not any(_ocupa_pagina(pagina, ret) for ret, _ in caixas)
+
+
+def _renderizar_figuras(
+    pagina: fitz.Page, num_pagina: int, chunk: dict[str, Any], contexto: ContextoAssets
+) -> tuple[list[tuple[fitz.Rect, tuple[int, int], str]], set[int]]:
+    """
+    Recorta cada figura da página como PNG (raster e gráfico vetorial, do jeito
+    que aparece no PDF) e monta o link.
+
+    Returns:
+        ([(retângulo, trecho no chunk, link)], xrefs das imagens embutidas que já
+        saíram nos recortes e não devem ser anexadas de novo ao fim da página).
+    """
+    figuras: list[tuple[fitz.Rect, tuple[int, int], str]] = []
+    for indice, (ret, pos) in enumerate(_agrupar_figuras(pagina, chunk)):
+        asset, aviso = renderizar_figura(
+            pagina, num_pagina, indice, ret, contexto.assets_dir, contexto.coletor
+        )
+        if aviso:
+            contexto.avisos.append(aviso)
+        if asset is None:
+            continue
+        link = _link_imagem(asset, contexto)
+        if _ocupa_pagina(pagina, ret):
+            # Figura do tamanho da página: o texto dentro dela não pode sumir.
+            trecho = chunk["text"][pos[0]:pos[1]].partition("\n\n")[2].strip()
+            if trecho:
+                link = f"{link}\n\n{trecho}"
+        figuras.append((ret, pos, link))
+
+    if not figuras:
+        return figuras, set()
+    dentro: dict[int, bool] = {}
+    for info in pagina.get_image_info(xrefs=True):
+        area = fitz.Rect(info["bbox"]) & pagina.rect
+        coberta = any(abs(area & ret) >= abs(area) * 0.9 for ret, _, _ in figuras)
+        dentro[info["xref"]] = dentro.get(info["xref"], True) and coberta
+    return figuras, {xref for xref, coberta in dentro.items() if coberta and xref}
+
+
+def _inserir_figuras(texto: str, figuras: list[tuple[fitz.Rect, tuple[int, int], str]]) -> str:
+    """Troca o placeholder (e o "picture text") de cada figura pelo link, no mesmo lugar."""
+    # De trás para frente para os offsets anteriores continuarem válidos.
+    for _, (inicio, fim), link in sorted(figuras, key=lambda f: f[1], reverse=True):
+        texto = f"{texto[:inicio]}{link}\n\n{texto[fim:]}"
+    return texto
+
+
+def _texto_filtrado_margens(
+    pagina: fitz.Page,
+    margem_pct: float,
+    figuras: list[tuple[fitz.Rect, tuple[int, int], str]] | None = None,
+) -> str:
     """Extrai texto da página ignorando blocos dentro da margem superior e inferior."""
     dados = pagina.get_text("dict")
     altura = pagina.rect.height
@@ -256,6 +424,7 @@ def _texto_filtrado_margens(pagina: fitz.Page, margem_pct: float) -> str:
     rodape_limite = altura - margem_px
 
     partes: list[str] = []
+    pendentes = sorted(figuras or [], key=lambda f: f[0].y0)
     for block in dados.get("blocks", []):
         if block.get("type") != 0:  # 0 = texto, 1 = imagem
             continue
@@ -264,11 +433,21 @@ def _texto_filtrado_margens(pagina: fitz.Page, margem_pct: float) -> str:
         # Ignora blocks que estão majoritariamente dentro das margens
         if y0 < topo_limite or y1 > rodape_limite:
             continue
+        # Texto de dentro de uma figura já aparece na imagem.
+        area = fitz.Rect(bbox)
+        if any(
+            abs(area & ret) > abs(area) * 0.5 and not _ocupa_pagina(pagina, ret)
+            for ret, _, _ in figuras or []
+        ):
+            continue
+        while pendentes and pendentes[0][0].y0 <= y0:
+            partes.append(f"\n{pendentes.pop(0)[2]}\n")
         for line in block.get("lines", []):
             linha = "".join(span.get("text", "") for span in line.get("spans", []))
             if linha.strip():
                 partes.append(linha.strip())
 
+    partes.extend(f"\n{link}" for _, _, link in pendentes)
     return "\n".join(partes)
 
 
@@ -340,23 +519,32 @@ def _persistir_render_pagina(
     return texto.rstrip() + "\n\n" + _link_arquivo(nome, caminho, contexto, f"página {num_pagina + 1}")
 
 
+def _link_imagem(asset: AssetImagem, contexto: ContextoAssets) -> str:
+    """Link de uma imagem, com OCR no alt-text em `ambos`."""
+    alt = "imagem"
+    if contexto.modo == ModoImagem.ambos and not asset.duplicado:
+        alt = alt_text_enxuto(ocr_bytes(asset.dados, asset.extensao))
+    return _link_arquivo(
+        asset.nome, asset.caminho_disco, contexto, alt, alias_wikilink=True,
+    )
+
+
 def _anexar_imagens_embutidas(
-    doc: fitz.Document, num_pagina: int, texto: str, contexto: ContextoAssets
+    doc: fitz.Document,
+    num_pagina: int,
+    texto: str,
+    contexto: ContextoAssets,
+    cobertos: set[int] | None = None,
 ) -> str:
-    """Extrai as imagens da página e anexa os links ao final do MD."""
-    assets, avisos = extrair_imagens(doc, num_pagina, contexto.assets_dir, contexto.coletor)
+    """Anexa ao fim da página as imagens que o layout não posicionou como figura."""
+    assets, avisos = extrair_imagens(
+        doc, num_pagina, contexto.assets_dir, contexto.coletor, cobertos
+    )
     contexto.avisos.extend(avisos)
     if not assets:
         return texto
 
-    links: list[str] = []
-    for asset in assets:
-        alt = "imagem"
-        if contexto.modo == ModoImagem.ambos and not asset.duplicado:
-            alt = alt_text_enxuto(ocr_bytes(asset.dados, asset.extensao))
-        links.append(_link_arquivo(
-            asset.nome, asset.caminho_disco, contexto, alt, alias_wikilink=True,
-        ))
+    links = [_link_imagem(asset, contexto) for asset in assets]
 
     return texto.rstrip() + "\n\n" + "\n\n".join(links)
 
@@ -380,4 +568,6 @@ def _link_arquivo(
     # md_dir precisa estar resolvido: no macOS /var é symlink de /private/var
     # e os caminhos dos assets já saem resolvidos — mistura viraria relpath gigante.
     rel = os.path.relpath(caminho_disco, contexto.md_dir.resolve())
+    # Espaço e parênteses no nome do PDF quebram o link Markdown.
+    rel = quote(rel, safe="".join(c for c in set(rel) if c not in " ()%#"))
     return f"![{alt}]({rel})"
