@@ -399,3 +399,149 @@ def test_pdf_marcador_de_pagina_em_ordem(tmp_path):
         assert posicoes[n - 1] < pos_texto
         if n < 3:
             assert pos_texto < posicoes[n]
+
+
+# --- Página curta (< _MIN_TEXTO_PAGINA): texto nativo ou scan? ----------------
+# Regressão: "Teste de CI." ia para OCR e saía "Teste de Cl.". Página curta só
+# vai ao OCR quando _parece_scan: U+FFFD, imagem >= 10% da página ou muitas curvas.
+
+
+def _png(tmp_path: Path, nome: str, tamanho: tuple[int, int]) -> Path:
+    """PNG branco de `tamanho` para inserir em página de teste."""
+    caminho = tmp_path / nome
+    Image.new("RGB", tamanho, color="white").save(caminho)
+    return caminho
+
+
+def _pdf_pagina(tmp_path: Path, nome: str, *, texto=None, imagem=None,
+                tamanho=(595, 842), desenho=None) -> Path:
+    """PDF de 1 página com texto, imagem de página inteira ou desenho opcionais."""
+    path = tmp_path / nome
+    doc = fitz.open()
+    pagina = doc.new_page(width=tamanho[0], height=tamanho[1])
+    if texto is not None:
+        pagina.insert_text((50, 50), texto)
+    if imagem is not None:
+        pagina.insert_image(fitz.Rect(0, 0, tamanho[0], tamanho[1]), filename=str(imagem))
+    if desenho is not None:
+        desenho(pagina)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _curvas_bezier(pagina: fitz.Page) -> None:
+    """Simula texto convertido em curvas: 70 segmentos bézier (>= _CURVAS_SCAN)."""
+    for i in range(70):
+        sh = pagina.new_shape()
+        x = 50 + (i % 35) * 8
+        y = 300 + (i // 35) * 40
+        sh.draw_bezier(fitz.Point(x, y), fitz.Point(x + 2, y - 8),
+                       fitz.Point(x + 4, y - 8), fitz.Point(x + 6, y))
+        sh.finish(color=(0, 0, 0))
+        sh.commit()
+
+
+def _linha_e_retangulo(pagina: fitz.Page) -> None:
+    """Desenho típico de página comum: uma linha e um retângulo, zero curvas."""
+    pagina.draw_line((50, 100), (500, 100))
+    pagina.draw_rect(fitz.Rect(50, 120, 300, 200))
+
+
+@pytest.mark.parametrize("texto", ["Teste de CI.", "O CI roda. Item II e CIA."])
+def test_pagina_curta_nativa_nao_vai_ao_ocr(tmp_path, texto):
+    """Texto curto sem sinal de scan sai intacto, sem chamar OCR."""
+    path = _pdf_pagina(tmp_path, "curto.pdf", texto=texto)
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        md = pdf_to_md(path)
+    assert texto in md
+    ocr.assert_not_called()
+
+
+def test_pagina_curta_com_imagem_cobrindo_pagina_vai_ao_ocr(tmp_path):
+    """Carimbo curto sobre scan de página inteira: OCR chamado (regressão do scan)."""
+    img = _png(tmp_path, "scan.png", (400, 200))
+    path = _pdf_pagina(tmp_path, "carimbo.pdf", texto="Carimbo 12",
+                       imagem=img, tamanho=(400, 200))
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        pdf_to_md(path)
+    ocr.assert_called()
+
+
+def test_pagina_curta_com_logo_pequeno_fica_nativa(tmp_path):
+    """Logo de 40x40 pt numa página A4 (< 10% da área) não torna a página scan."""
+    img = _png(tmp_path, "logo.png", (40, 40))
+    path = _pdf_pagina(tmp_path, "logo.pdf", texto="Teste de CI.", imagem=None)
+    doc = fitz.open(path)
+    doc[0].insert_image(fitz.Rect(500, 50, 540, 90), filename=str(img))
+    doc.saveIncr()
+    doc.close()
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        md = pdf_to_md(path)
+    assert "Teste de CI." in md
+    ocr.assert_not_called()
+
+
+def test_pagina_vazia_vai_ao_ocr(tmp_path):
+    """Página sem texto nenhum continua indo ao OCR, como antes."""
+    path = _pdf_pagina(tmp_path, "vazia.pdf")
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        pdf_to_md(path)
+    ocr.assert_called()
+
+
+def test_pagina_curta_ignorar_preserva_texto_nativo(tmp_path):
+    """Modo ignorar não descarta texto nativo curto."""
+    path = _pdf_pagina(tmp_path, "curto.pdf", texto="Teste de CI.")
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        md = pdf_to_md(path, modo_imagem=ModoImagem.ignorar)
+    assert "Teste de CI." in md
+    ocr.assert_not_called()
+
+
+def test_scan_curto_ignorar_continua_vazio(tmp_path):
+    """Scan com carimbo curto em modo ignorar: descartado, sem OCR."""
+    img = _png(tmp_path, "scan.png", (400, 200))
+    path = _pdf_pagina(tmp_path, "carimbo.pdf", texto="Carimbo 12",
+                       imagem=img, tamanho=(400, 200))
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        md = pdf_to_md(path, modo_imagem=ModoImagem.ignorar)
+    assert re.sub(r"<!-- page: \d+ -->\n?", "", md).strip() == ""
+    ocr.assert_not_called()
+
+
+def test_pagina_curta_com_curvas_vai_ao_ocr(tmp_path):
+    """Texto curto + muitas curvas (texto convertido em vetor): OCR chamado."""
+    path = _pdf_pagina(tmp_path, "curvas.pdf", texto="Teste de CI.", desenho=_curvas_bezier)
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        pdf_to_md(path)
+    ocr.assert_called()
+
+
+def test_pagina_curta_com_linha_e_retangulo_fica_nativa(tmp_path):
+    """Linha e retângulo (zero curvas) não tornam a página scan."""
+    path = _pdf_pagina(tmp_path, "linhas.pdf", texto="Teste de CI.", desenho=_linha_e_retangulo)
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        md = pdf_to_md(path)
+    assert "Teste de CI." in md
+    ocr.assert_not_called()
+
+
+def test_pagina_curta_com_ufffd_vai_ao_ocr(tmp_path, monkeypatch):
+    """U+FFFD no texto nativo = fonte quebrada: texto não confiável, OCR chamado."""
+    # insert_text troca U+FFFD por "·" ao gravar, então o caractere é injetado
+    # na leitura: get_text() sem argumentos (o que o converter usa) devolve o
+    # texto corrompido. Chamadas com argumentos (dict, blocks) seguem reais.
+    original = fitz.Page.get_text
+
+    def com_ufffd(self, *args, **kwargs):
+        texto = original(self, *args, **kwargs)
+        if args or kwargs:
+            return texto
+        return texto + "\ufffd"
+
+    monkeypatch.setattr(fitz.Page, "get_text", com_ufffd)
+    path = _pdf_pagina(tmp_path, "quebrado.pdf", texto="Teste de CI.")
+    with patch("core.converter.image_to_md", return_value="OCR") as ocr:
+        pdf_to_md(path)
+    ocr.assert_called()
