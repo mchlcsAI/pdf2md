@@ -22,7 +22,13 @@ from core.image_converter import (
     ocr_bytes,
     wikilink_imagem,
 )
-from core.pdf_images import extrair_imagens, renderizar_figura
+from core.pdf_images import (
+    desenhos,
+    extrair_imagens,
+    imagens_desenhadas,
+    renderizar_figura,
+    visivel,
+)
 from core.quality import reparar_ligaduras
 from core.utils import (
     _MAX_BYTES_RENDER_PAGINA,
@@ -65,7 +71,10 @@ _FOLGA_TRACOS = 40.0
 # Figura que cobre quase a página toda é scan, não figura dentro de texto.
 _FRACAO_PAGINA_SCAN = 0.8
 # Soma de imagens raster a partir da qual texto curto sobre elas é scan.
-_FRACAO_SOMA_SCAN = 0.5
+# WHY 0,2: scan pequeno com carimbo (A5 numa A4 = 0,4988; cupom = 0,263) ia
+# como figura e o texto dele sumia do .md; figura com legenda medida no teste
+# cobre ~0,16. Errar para OCR custa pouco (o render da página é anexado).
+_FRACAO_SOMA_SCAN = 0.2
 
 # Margem vertical padrão (em % da altura da página) ignorada quando
 # --ignorar-margens está ativo. Cobre cabeçalhos e rodapés comuns.
@@ -260,10 +269,8 @@ def _processar_pagina(
         if contexto is not None and contexto.modo in (ModoImagem.extrair, ModoImagem.ambos)
         else None
     )
-    # WHY: o layout devolve caixas na página sem rotação (ele chama
-    # remove_rotation). Sem o mesmo aqui, comparar retângulos erra.
-    if extracao and pagina.rotation:
-        pagina.remove_rotation()
+    if extracao:
+        chunk = _caixas_visiveis(doc, num_pagina, pagina, chunk)
 
     tamanho = len(texto_pagina.strip())
     # Texto curto só vai ao OCR se parecer scan: página sem texto é scan por
@@ -317,14 +324,19 @@ def _parece_scan(pagina: fitz.Page, texto: str) -> bool:
 
     area_pagina = pagina.rect.get_area()
     area_imagens = sum(
-        (fitz.Rect(info["bbox"]) & pagina.rect).get_area()
-        for info in pagina.get_image_info()
+        (visivel(pagina, info["bbox"]) & pagina.rect).get_area()
+        for info in imagens_desenhadas(pagina)
     )
     if area_imagens >= _FRACAO_IMAGEM_SCAN * area_pagina:
         return True
 
+    return _em_curvas(pagina)
+
+
+def _em_curvas(pagina: fitz.Page) -> bool:
+    """True quando a página tem segmentos de curva de texto convertido em vetor."""
     curvas = sum(
-        1 for desenho in pagina.get_drawings() for item in desenho["items"] if item[0] == "c"
+        1 for desenho in desenhos(pagina) for item in desenho["items"] if item[0] == "c"
     )
     return curvas >= _CURVAS_SCAN
 
@@ -336,6 +348,51 @@ def _texto_nativo_pagina(num_pagina: int, chunks: list[dict[str, Any]], texto_br
         if md:
             return md
     return texto_bruto.strip()
+
+
+def _caixas_visiveis(
+    doc: fitz.Document, num_pagina: int, pagina: fitz.Page, chunk: dict[str, Any]
+) -> dict[str, Any]:
+    """
+    Chunk com as caixas do layout nas coordenadas visíveis da página, as de
+    `visivel` e de get_pixmap. Página sem rotação: o layout já está nelas.
+
+    WHY: o pymupdf4llm abre o PDF por conta própria e gira a página com
+    remove_rotation; com CropBox o resultado fica deslocado da área visível.
+    Girar a página daqui para igualar lança com widget de Rect vazio e corta
+    o OCR; converter as caixas não mexe no documento.
+    """
+    if not pagina.rotation or not chunk.get("page_boxes"):
+        return chunk
+    matriz = _matriz_layout(doc, num_pagina, pagina) * pagina.rotation_matrix
+    caixas = [
+        {**caixa, "bbox": tuple(fitz.Rect(caixa["bbox"]) * matriz)}
+        for caixa in chunk["page_boxes"]
+    ]
+    return {**chunk, "page_boxes": caixas}
+
+
+def _matriz_layout(doc: fitz.Document, num_pagina: int, pagina: fitz.Page) -> fitz.Matrix:
+    """Matriz das coordenadas do layout para as da página sem rotação.
+
+    Mede o que o remove_rotation faz numa cópia descartável da página (sem
+    anotações, que é onde ele lança), em vez de reproduzir a conta dele.
+    """
+    def _para_pdf(pag: fitz.Page) -> fitz.Matrix:
+        return fitz.Matrix(1, 0, 0, -1, pag.cropbox.x0, pag.mediabox.y1 - pag.cropbox.y0)
+
+    copia = fitz.open()
+    try:
+        copia.insert_pdf(doc, from_page=num_pagina, to_page=num_pagina, annots=False)
+        girada = copia[0]
+        antes = _para_pdf(girada)
+        inversa = girada.remove_rotation()
+        return ~(antes * ~inversa * ~_para_pdf(girada))
+    except Exception:
+        # Sem a cópia, vale o caso comum (sem CropBox): layout = área visível.
+        return pagina.derotation_matrix
+    finally:
+        copia.close()
 
 
 def _caixas_de_figura(chunk: dict[str, Any]) -> list[tuple[fitz.Rect, tuple[int, int]]]:
@@ -356,7 +413,8 @@ def _agrupar_figuras(
     uma caixa por barra) e inclui os traços soltos em volta, como os eixos.
     Imagens raster distintas continuam separadas.
     """
-    rasters = [fitz.Rect(i["bbox"]) for i in pagina.get_image_info()]
+    # As caixas do layout estão em coordenadas visíveis; as da página, não.
+    rasters = [visivel(pagina, i["bbox"]) for i in imagens_desenhadas(pagina)]
 
     def _tem_raster(ret: fitz.Rect) -> bool:
         return any(not (ret & r).is_empty for r in rasters)
@@ -380,7 +438,7 @@ def _agrupar_figuras(
         fitz.Rect(c["bbox"]) for c in chunk.get("page_boxes") or []
         if c["pos"][0] not in figuras_pos
     ]
-    tracos = [d["rect"] for d in pagina.get_drawings()] if grupos else []
+    tracos = [visivel(pagina, d["rect"]) for d in desenhos(pagina)] if grupos else []
     resultado = []
     for ret, pos in grupos:
         if not _tem_raster(ret):
@@ -420,13 +478,14 @@ def _pagina_de_figura(pagina: fitz.Page, texto_pagina: str, chunk: dict[str, Any
     True para página com pouco texto nativo (ex.: só a legenda) e figura que
     não ocupa a página toda: sem isto ela iria para o OCR e a figura viraria texto.
     """
-    if not texto_pagina.strip():
+    # Texto em curvas é scan: como figura, o texto dele não chegaria ao .md.
+    if not texto_pagina.strip() or _em_curvas(pagina):
         return False
     caixas = _caixas_de_figura(chunk)
     # WHY: a soma pega scan com margem branca ou fatiado em faixas, em que
     # nenhuma imagem sozinha ocupa a página. Na dúvida vai ao OCR.
     area_raster = sum(
-        abs(fitz.Rect(info["bbox"]) & pagina.rect) for info in pagina.get_image_info()
+        abs(visivel(pagina, info["bbox"]) & pagina.rect) for info in imagens_desenhadas(pagina)
     )
     if area_raster >= abs(pagina.rect) * _FRACAO_SOMA_SCAN:
         return False
@@ -470,8 +529,8 @@ def _renderizar_figuras(
     if not figuras:
         return figuras, set()
     dentro: dict[int, bool] = {}
-    for info in pagina.get_image_info(xrefs=True):
-        area = fitz.Rect(info["bbox"]) & pagina.rect
+    for info in imagens_desenhadas(pagina, xrefs=True):
+        area = visivel(pagina, info["bbox"]) & pagina.rect
         coberta = any(abs(area & ret) >= abs(area) * 0.9 for ret, _, _ in figuras)
         dentro[info["xref"]] = dentro.get(info["xref"], True) and coberta
     return figuras, {xref for xref, coberta in dentro.items() if coberta and xref}
@@ -502,13 +561,13 @@ def _texto_filtrado_margens(
     for block in dados.get("blocks", []):
         if block.get("type") != 0:  # 0 = texto, 1 = imagem
             continue
-        bbox = block.get("bbox", (0, 0, 0, 0))
-        y0, y1 = bbox[1], bbox[3]
+        # Margem é topo/rodapé do que se vê, não da página sem rotação.
+        area = visivel(pagina, block.get("bbox", (0, 0, 0, 0)))
+        y0, y1 = area.y0, area.y1
         # Ignora blocks que estão majoritariamente dentro das margens
         if y0 < topo_limite or y1 > rodape_limite:
             continue
         # Texto de dentro de uma figura já aparece na imagem.
-        area = fitz.Rect(bbox)
         if any(
             abs(area & ret) > abs(area) * 0.5 and not _ocupa_pagina(pagina, ret)
             for ret, _, _ in figuras or []
@@ -562,7 +621,8 @@ def _persistir_render_pagina(
     Renders contam no limite anti resource-bomb do documento (coletor):
     um scan de 10k páginas não pode gravar 10k PNGs sem aviso.
     """
-    from core.pdf_images import caminho_seguro, preparar_assets_dir
+    from core.image_assets import gravar_asset
+    from core.pdf_images import preparar_assets_dir
 
     if contexto.coletor.atingiu_limite():
         # FIX 4: guard anti-duplicação — 10k páginas-scan geravam 9.5k
@@ -585,9 +645,10 @@ def _persistir_render_pagina(
     # Valida/cria o diretório (mesmas regras dos assets: symlink recusado)
     dir_assets = preparar_assets_dir(contexto.assets_dir)
 
-    nome = f"{contexto.coletor.prefixo}p{num_pagina + 1:03d}_full.png"
-    caminho = caminho_seguro(dir_assets, nome)
-    caminho.write_bytes(dados)
+    # Mesma gravação dos assets: em pasta compartilhada não apaga o de outro PDF.
+    nome, caminho = gravar_asset(
+        dir_assets, contexto.coletor.prefixo, f"p{num_pagina + 1:03d}_full", ".png", dados
+    )
     contexto.coletor.total += 1
 
     return texto.rstrip() + "\n\n" + _link_arquivo(nome, caminho, contexto, f"página {num_pagina + 1}")

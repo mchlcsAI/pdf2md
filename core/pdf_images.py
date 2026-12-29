@@ -13,6 +13,7 @@ Segurança (gate Sentinel):
 - Symlink: diretório de assets que é symlink é recusado.
 """
 from pathlib import Path
+from typing import Any
 
 import fitz  # PyMuPDF
 
@@ -32,10 +33,55 @@ __all__ = [
     "AssetImagem",
     "ColetorAssets",
     "extrair_imagens",
+    "imagens_desenhadas",
+    "desenhos",
+    "visivel",
     "renderizar_figura",
     "preparar_assets_dir",
     "caminho_seguro",
 ]
+
+
+def imagens_desenhadas(pagina: fitz.Page, xrefs: bool = False) -> list[dict[str, Any]]:
+    """get_image_info que não derruba o arquivo: imagem corrompida (JPX) faz o
+    MuPDF lançar para a página inteira; sem a lista, a página segue sem filtro."""
+    try:
+        return list(pagina.get_image_info(xrefs=xrefs))
+    except Exception:
+        return []
+
+
+def desenhos(pagina: fitz.Page) -> list[dict[str, Any]]:
+    """get_drawings com a mesma proteção de `imagens_desenhadas`."""
+    try:
+        return list(pagina.get_drawings())
+    except Exception:
+        return []
+
+
+def visivel(pagina: fitz.Page, retangulo: Any) -> fitz.Rect:
+    """
+    Leva um retângulo de get_text/get_image_info/get_drawings (página sem
+    rotação) para as coordenadas visíveis, as mesmas do layout e de get_pixmap.
+
+    WHY: girar a página com remove_rotation lança com widget de Rect vazio e
+    perde conteúdo com CropBox; converter as caixas não mexe no documento.
+    """
+    return fitz.Rect(retangulo) * pagina.rotation_matrix
+
+
+def _xrefs_desenhados(pagina: fitz.Page) -> set[int]:
+    """xrefs das imagens desenhadas na página; 0 = alguma sem identificação."""
+    try:
+        infos = pagina.get_image_info(xrefs=True)
+        pintadas = sum(1 for tipo, _ in pagina.get_bboxlog() if tipo == "fill-image")
+    except Exception:
+        return {0}  # sem a lista não dá para filtrar: anexa tudo, não perde nada
+    xrefs = {info["xref"] for info in infos}
+    # get_image_info omite imagem com opacidade < 50%; o bboxlog ainda a conta.
+    if pintadas > len(infos):
+        xrefs.add(0)
+    return xrefs
 
 
 def _converter_png(doc: fitz.Document, xref: int) -> tuple[bytes, str] | None:
@@ -83,8 +129,11 @@ def _original_fiel(pagina: fitz.Page, recorte: fitz.Rect) -> tuple[int, int] | N
     Qualquer diferença visível (máscara, rotação, CMYK, texto ou desenho por
     cima, mais de uma imagem) devolve None e a figura é recortada da página.
     """
+    # Página girada: o arquivo original apareceria sem a rotação da página.
+    if pagina.rotation:
+        return None
     infos = [
-        i for i in pagina.get_image_info(xrefs=True)
+        i for i in imagens_desenhadas(pagina, xrefs=True)
         if not (fitz.Rect(i["bbox"]) & recorte).is_empty
     ]
     if len(infos) != 1 or not infos[0]["xref"]:
@@ -102,7 +151,7 @@ def _original_fiel(pagina: fitz.Page, recorte: fitz.Rect) -> tuple[int, int] | N
     )
     if indice is None or mascara or pagina.get_text(clip=recorte).strip():
         return None
-    if any(desenho["rect"].intersects(recorte) for desenho in pagina.get_drawings()):
+    if any(desenho["rect"].intersects(recorte) for desenho in desenhos(pagina)):
         return None
     return indice, info["xref"]
 
@@ -181,7 +230,7 @@ def extrair_imagens(
     informacoes = pagina.get_images(full=True)
     # WHY: get_images lista o que está em /Resources, que pode ser do documento
     # inteiro. xref 0 = desenho não identificado; aí não filtra, para não perder.
-    desenhadas = {i["xref"] for i in pagina.get_image_info(xrefs=True)} if informacoes else set()
+    desenhadas = _xrefs_desenhados(pagina) if informacoes else set()
     for idx, info in enumerate(informacoes):
         if 0 not in desenhadas and info[0] not in desenhadas:
             continue
