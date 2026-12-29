@@ -190,7 +190,19 @@ def registrar_asset(
 
     nome = gerar_nome(coletor.prefixo, base_nome, extensao)
     caminho = caminho_seguro(assets_dir, nome)
-    caminho.write_bytes(dados)
+    if not coletor.prefixo:
+        caminho.write_bytes(dados)  # pasta só deste documento: regravar é correto
+    else:
+        # Pasta compartilhada: stems parecidos ("a b"/"a_b") dão o mesmo
+        # prefixo. "xb" não sobrescreve; conteúdo diferente ganha outro nome.
+        try:
+            with caminho.open("xb") as arquivo:
+                arquivo.write(dados)
+        except FileExistsError:
+            if caminho.read_bytes() != dados:
+                nome = gerar_nome(coletor.prefixo, f"{base_nome}-{chave[:8]}", extensao)
+                caminho = caminho_seguro(assets_dir, nome)
+                caminho.write_bytes(dados)
 
     # Cache sem bytes — referência leve para futuras duplicatas
     coletor.cache[chave] = AssetImagem(

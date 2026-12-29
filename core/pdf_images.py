@@ -174,13 +174,17 @@ def extrair_imagens(
         (assets, avisos) — assets com arquivo já gravado em disco.
     """
     coletor = coletor or ColetorAssets()
-    assets_dir = preparar_assets_dir(assets_dir)
     pagina = doc.load_page(num_pagina)
     assets: list[AssetImagem] = []
     avisos: list[str] = []
 
     informacoes = pagina.get_images(full=True)
+    # WHY: get_images lista o que está em /Resources, que pode ser do documento
+    # inteiro. xref 0 = desenho não identificado; aí não filtra, para não perder.
+    desenhadas = {i["xref"] for i in pagina.get_image_info(xrefs=True)} if informacoes else set()
     for idx, info in enumerate(informacoes):
+        if 0 not in desenhadas and info[0] not in desenhadas:
+            continue
         if pular_xrefs and info[0] in pular_xrefs:
             continue
         if coletor.atingiu_limite():
@@ -206,7 +210,8 @@ def extrair_imagens(
 
         origem_descricao = f"{idx + 1} da página {num_pagina + 1}"
         asset, aviso = registrar_asset(
-            assets_dir, coletor,
+            # Só cria a pasta quando há o que gravar.
+            preparar_assets_dir(assets_dir), coletor,
             f"img_p{num_pagina + 1:03d}_{idx}", ext, dados, origem_descricao,
         )
         if aviso:

@@ -64,6 +64,8 @@ _FOLGA_TRACOS = 40.0
 
 # Figura que cobre quase a página toda é scan, não figura dentro de texto.
 _FRACAO_PAGINA_SCAN = 0.8
+# Soma de imagens raster a partir da qual texto curto sobre elas é scan.
+_FRACAO_SOMA_SCAN = 0.5
 
 # Margem vertical padrão (em % da altura da página) ignorada quando
 # --ignorar-margens está ativo. Cobre cabeçalhos e rodapés comuns.
@@ -258,6 +260,10 @@ def _processar_pagina(
         if contexto is not None and contexto.modo in (ModoImagem.extrair, ModoImagem.ambos)
         else None
     )
+    # WHY: o layout devolve caixas na página sem rotação (ele chama
+    # remove_rotation). Sem o mesmo aqui, comparar retângulos erra.
+    if extracao and pagina.rotation:
+        pagina.remove_rotation()
 
     tamanho = len(texto_pagina.strip())
     # Texto curto só vai ao OCR se parecer scan: página sem texto é scan por
@@ -417,6 +423,13 @@ def _pagina_de_figura(pagina: fitz.Page, texto_pagina: str, chunk: dict[str, Any
     if not texto_pagina.strip():
         return False
     caixas = _caixas_de_figura(chunk)
+    # WHY: a soma pega scan com margem branca ou fatiado em faixas, em que
+    # nenhuma imagem sozinha ocupa a página. Na dúvida vai ao OCR.
+    area_raster = sum(
+        abs(fitz.Rect(info["bbox"]) & pagina.rect) for info in pagina.get_image_info()
+    )
+    if area_raster >= abs(pagina.rect) * _FRACAO_SOMA_SCAN:
+        return False
     return bool(caixas) and not any(_ocupa_pagina(pagina, ret) for ret, _ in caixas)
 
 
@@ -441,8 +454,14 @@ def _renderizar_figuras(
         if asset is None:
             continue
         link = _link_imagem(asset, contexto)
-        if _ocupa_pagina(pagina, ret):
-            # Figura do tamanho da página: o texto dentro dela não pode sumir.
+        # O layout usa o mesmo marcador para tabela que não conseguiu montar;
+        # ali o trecho são os dados dela.
+        tabela = any(
+            caixa.get("class") == "table" and pos[0] <= caixa["pos"][0] < pos[1]
+            for caixa in chunk.get("page_boxes") or []
+        )
+        if tabela or _ocupa_pagina(pagina, ret):
+            # O texto dentro da figura não pode sumir.
             trecho = chunk["text"][pos[0]:pos[1]].partition("\n\n")[2].strip()
             if trecho:
                 link = f"{link}\n\n{trecho}"
