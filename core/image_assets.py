@@ -138,6 +138,29 @@ def caminho_seguro(assets_dir: Path, nome: str) -> Path:
     return caminho
 
 
+def gravar_asset(
+    assets_dir: Path, prefixo: str, base_nome: str, extensao: str, dados: bytes
+) -> tuple[str, Path]:
+    """Grava o arquivo sem apagar o de outro documento; devolve (nome, caminho)."""
+    nome = gerar_nome(prefixo, base_nome, extensao)
+    caminho = caminho_seguro(assets_dir, nome)
+    if not prefixo:
+        caminho.write_bytes(dados)  # pasta só deste documento: regravar é correto
+        return nome, caminho
+    # Pasta compartilhada: stems parecidos ("a b"/"a_b") dão o mesmo
+    # prefixo. "xb" não sobrescreve; conteúdo diferente ganha outro nome.
+    try:
+        with caminho.open("xb") as arquivo:
+            arquivo.write(dados)
+    except FileExistsError:
+        if caminho.read_bytes() != dados:
+            sufixo = hashlib.sha256(dados).hexdigest()[:8]
+            nome = gerar_nome(prefixo, f"{base_nome}-{sufixo}", extensao)
+            caminho = caminho_seguro(assets_dir, nome)
+            caminho.write_bytes(dados)
+    return nome, caminho
+
+
 def registrar_asset(
     assets_dir: Path,
     coletor: ColetorAssets,
@@ -188,9 +211,7 @@ def registrar_asset(
             duplicado=True,
         ), None
 
-    nome = gerar_nome(coletor.prefixo, base_nome, extensao)
-    caminho = caminho_seguro(assets_dir, nome)
-    caminho.write_bytes(dados)
+    nome, caminho = gravar_asset(assets_dir, coletor.prefixo, base_nome, extensao, dados)
 
     # Cache sem bytes — referência leve para futuras duplicatas
     coletor.cache[chave] = AssetImagem(

@@ -210,8 +210,8 @@ def test_cli_converter_flags_imagens_propagadas(tmp_path):
     assert chamada.kwargs["assets_dir"] == tmp_path / "assets"
 
 
-def test_cli_converter_imagens_padrao_transcrever(tmp_path):
-    """Sem --imagens → ModoImagem.transcrever (backward-compatible)."""
+def test_cli_converter_imagens_padrao_por_formato(tmp_path):
+    """Sem --imagens → None: o batch decide (PDF extrai, o resto transcreve)."""
     origem = tmp_path / "documento.docx"
     origem.write_text("dummy")
 
@@ -222,7 +222,7 @@ def test_cli_converter_imagens_padrao_transcrever(tmp_path):
         result = runner.invoke(app, ["converter", str(origem), str(tmp_path)])
 
     assert result.exit_code == 0
-    assert batch_mock.call_args.kwargs["modo_imagem"] == ModoImagem.transcrever
+    assert batch_mock.call_args.kwargs["modo_imagem"] is None
 
 
 def test_cli_converter_ajuda_mostra_imagens():

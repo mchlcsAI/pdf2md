@@ -90,7 +90,7 @@ def _processar_arquivo(
     llm_fallback: bool = False,
     ignorar_margens: float = 0.0,
     llm_config: ConfigLLM | None = None,
-    modo_imagem: ModoImagem = ModoImagem.transcrever,
+    modo_imagem: ModoImagem | None = None,
     assets_dir: Path | None = None,
 ) -> ResultadoArquivo:
     """
@@ -136,7 +136,7 @@ def _processar_arquivo(
 def _converter_arquivo(
     origem: Path,
     ignorar_margens: float = 0.0,
-    modo_imagem: ModoImagem = ModoImagem.transcrever,
+    modo_imagem: ModoImagem | None = None,
     destino: Path | None = None,
     obsidian: bool = False,
     assets_dir: Path | None = None,
@@ -157,6 +157,9 @@ def _converter_arquivo(
     )
     if conversor is None:
         return None
+    if modo_imagem is None:
+        # Sem --imagens: PDF mantém as figuras como imagem; o resto só texto.
+        modo_imagem = ModoImagem.extrair if conversor is pdf_to_md else ModoImagem.transcrever
     if conversor is pdf_to_md:
         return _pdf_to_md(
             origem, ignorar_margens, modo_imagem,
@@ -193,7 +196,8 @@ def _resolver_assets(
         return assets_dir, _prefixo_seguro(destino, origem)
     if obsidian:
         return destino_efetivo / "attachments", _prefixo_seguro(destino, origem)
-    return destino_efetivo / f"{origem.stem}_assets", ""
+    # Stem do .md destino: já é único no batch (a.md / a-pdf.md).
+    return destino_efetivo / f"{destino.stem if destino else origem.stem}_assets", ""
 
 
 def _prefixo_seguro(destino: Path | None, origem: Path) -> str:
@@ -300,7 +304,7 @@ def batch_convert(
     llm_fallback: bool = False,
     ignorar_margens: float = 0.0,
     llm_config: ConfigLLM | None = None,
-    modo_imagem: ModoImagem = ModoImagem.transcrever,
+    modo_imagem: ModoImagem | None = None,
     assets_dir: Path | None = None,
     ao_iniciar: Callable[[Path], None] | None = None,
     ao_concluir: Callable[[ResultadoArquivo], None] | None = None,
@@ -424,7 +428,7 @@ def _executar_paralelo(
     llm_fallback: bool,
     ignorar_margens: float = 0.0,
     llm_config: ConfigLLM | None = None,
-    modo_imagem: ModoImagem = ModoImagem.transcrever,
+    modo_imagem: ModoImagem | None = None,
     assets_dir: Path | None = None,
     ao_iniciar: Callable[[Path], None] | None = None,
     ao_concluir: Callable[[ResultadoArquivo], None] | None = None,

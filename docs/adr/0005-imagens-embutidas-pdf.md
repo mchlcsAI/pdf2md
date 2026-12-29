@@ -65,6 +65,20 @@ Decisões travadas:
   formato (HEIC→PNG), compressão de asset, posição exata do link no fluxo
   do texto (links vão ao fim do chunk da página).
 
+## Emenda — imagem continua imagem (PDF)
+
+- Sem `--imagens`, PDF passa a usar `extrair` (DOCX segue em `transcrever`).
+  `pdf_to_md()` como biblioteca mantém o default `transcrever`.
+- Figuras saem **na posição** em que aparecem: o link substitui o placeholder
+  "picture omitted" do pymupdf4llm (e o "picture text") usando `page_boxes`.
+- Gráfico vetorial é recortado em PNG (200 dpi); imagem raster que é a figura
+  inteira usa o arquivo original. O que o layout não marcar como figura continua
+  indo ao fim da página.
+- Página com texto curto (menos de 50 caracteres) vai ao OCR quando as imagens
+  somam 20% da área ou mais. **Risco aceito:** entre 10% e 20% (ex.: recibo
+  pequeno com um título) a página fica como figura e o texto dentro da imagem
+  não entra no `.md`. Separar isso de "figura com legenda" pediria OCR da figura.
+
 ## Alternativas rejeitadas
 
 - **Base64 inline (D2):** infla o MD e quebra Obsidian/diff.
