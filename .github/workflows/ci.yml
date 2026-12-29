@@ -61,9 +61,15 @@ jobs:
       - name: Auditoria de dependências (pip-audit)
         # Audita a árvore do lock (runtime+dev) — o toolchain do runner
         # (pip/msgpack/setuptools) não é embarcado no binário.
+        # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): pillow 13.0.0 — divisão/módulo
+        # INT32_MIN por -1 em ImageMath derruba o processo. Não atinge: nem
+        # core/ nem as dependências usam ImageMath (conferido em 2026-12-28).
+        # Não atualizamos porque não há versão corrigida nessa data. Remover a
+        # flag assim que o pillow publicar a correção: subir a versão e apagar
+        # o --ignore-vuln.
         run: |
           uv export --frozen --no-hashes -o /tmp/reqs.txt
-          uv run pip-audit -r /tmp/reqs.txt
+          uv run pip-audit -r /tmp/reqs.txt --ignore-vuln CVE-2026-137940
 
       - name: Scan de segredos (detect-secrets)
         # Gate real: o `scan --baseline` auto-atualiza o baseline e sai 0

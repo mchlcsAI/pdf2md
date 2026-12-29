@@ -34,8 +34,21 @@ if TYPE_CHECKING:
     from core.llm_enhancer import ConfigLLM
 
 # Mínimo de caracteres para considerar que uma página tem texto nativo suficiente.
-# Abaixo disso, a página é tratada como imagem e passa por OCR.
+# Abaixo disso, a página só é tratada como scan se _parece_scan confirmar: texto
+# curto sem sinal de scan ("Teste de CI.") fica nativo, senão o OCR troca CI por Cl.
 _MIN_TEXTO_PAGINA = 50
+
+# Página curta com imagens cobrindo >= esta fração da área é scan (carimbo sobre
+# scan). Medido: logo de 40x40 pt numa A4 ~0,3%; scan de página inteira 100%.
+# 10% separa logo/ícone de scan sem depender do tamanho exato da imagem.
+_FRACAO_IMAGEM_SCAN = 0.10
+
+# Segmentos "c" (curva bézier) em get_drawings() a partir dos quais a página curta
+# é texto convertido em curvas. Medido com PyMuPDF: frase de 12 caracteres em
+# contornos de glifo (Arial) = 127 curvas; retângulo com cantos arredondados = 4;
+# linha + retângulo = 0. Com 60, ~6 glifos em curva já marcam scan e uma página
+# comum com alguns botões arredondados continua nativa.
+_CURVAS_SCAN = 60
 
 # DPI para renderização de páginas sem texto nativo (para OCR).
 _OCR_DPI = 300
@@ -87,7 +100,9 @@ def pdf_to_md(
 
     Estratégia:
     1. Tenta extrair texto via pymupdf4llm.to_markdown()
-    2. Para cada página sem texto (ou texto < 50 chars), aplica OCR via image_converter
+    2. Para cada página sem texto, ou com texto curto que parece scan
+       (`_parece_scan`), aplica OCR via image_converter. Texto curto sem
+       sinal de scan segue o caminho nativo das páginas longas
     3. Retorna MD concatenado de todas as páginas
 
     Args:
@@ -244,8 +259,19 @@ def _processar_pagina(
         else None
     )
 
-    if len(texto_pagina.strip()) >= _MIN_TEXTO_PAGINA or (
-        extracao and _pagina_de_figura(pagina, texto_pagina, chunk)
+    tamanho = len(texto_pagina.strip())
+    # Texto curto só vai ao OCR se parecer scan: página sem texto é scan por
+    # definição, e _parece_scan só é consultado quando há texto curto. Com as
+    # imagens pedidas, figura com legenda também segue nativa (senão viraria
+    # texto de OCR), salvo se a fonte estiver quebrada (U+FFFD).
+    if (
+        tamanho >= _MIN_TEXTO_PAGINA
+        or (tamanho > 0 and not _parece_scan(pagina, texto_pagina))
+        or (
+            extracao
+            and "\ufffd" not in texto_pagina
+            and _pagina_de_figura(pagina, texto_pagina, chunk)
+        )
     ):
         figuras: list[tuple[fitz.Rect, tuple[int, int], str]] = []
         cobertos: set[int] = set()
@@ -266,6 +292,35 @@ def _processar_pagina(
     if contexto is not None and contexto.modo == ModoImagem.ignorar:
         return ""  # modo ignorar: descarta sem OCR (e sem render persistido)
     return _ocr_pagina(pagina, num_pagina, contexto, visao)
+
+
+def _parece_scan(pagina: fitz.Page, texto: str) -> bool:
+    """Diz se uma página com texto curto é scan (carimbo/número sobre imagem).
+
+    Verdadeiro se QUALQUER sinal aparecer:
+    - U+FFFD no texto: fonte quebrada, o texto nativo não é confiável;
+    - imagens (inline inclusas) cobrindo >= _FRACAO_IMAGEM_SCAN da página;
+    - >= _CURVAS_SCAN segmentos de curva: texto convertido em vetor.
+
+    WHY: sem este teste, todo texto curto ia ao OCR, e o OCR troca CI por Cl.
+    em texto legível. Imagem somada sem deduplicar sobreposição pode passar
+    do limite; isso só torna a página mais propensa a OCR, nunca a perder texto.
+    """
+    if "\ufffd" in texto:
+        return True
+
+    area_pagina = pagina.rect.get_area()
+    area_imagens = sum(
+        (fitz.Rect(info["bbox"]) & pagina.rect).get_area()
+        for info in pagina.get_image_info()
+    )
+    if area_imagens >= _FRACAO_IMAGEM_SCAN * area_pagina:
+        return True
+
+    curvas = sum(
+        1 for desenho in pagina.get_drawings() for item in desenho["items"] if item[0] == "c"
+    )
+    return curvas >= _CURVAS_SCAN
 
 
 def _texto_nativo_pagina(num_pagina: int, chunks: list[dict[str, Any]], texto_bruto: str) -> str:

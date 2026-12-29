@@ -2,6 +2,8 @@
 
 **Stack:** Python 3.12 + pymupdf4llm + Typer | SwiftUI (macOS 13+)
 **Test cmd:** `uv run pytest tests/ -v`
+**E2E cmd:** `uv run pytest tests/test_e2e_cli.py -v` (roda `python -m core` por subprocess)
+**Rodar o app à mão:** skill `.claude/skills/run-pdf2md/SKILL.md`
 **Lint cmd:** `uv run ruff check core/ tests/`
 **Build app:** `./scripts/build_app.sh` (PyInstaller + swiftc + codesign + DMG — o PyInstaller cru sem `--add-data` gera binário quebrado)
 
